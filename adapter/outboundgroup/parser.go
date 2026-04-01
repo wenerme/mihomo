@@ -212,7 +212,14 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		if err != nil {
 			return nil, err
 		}
-		return NewLoadBalance(groupOption, opt, emptyFallback, providers)
+		lb, err := NewLoadBalance(groupOption, opt, emptyFallback, providers)
+		if err != nil {
+			return nil, err
+		}
+		if opt.Strategy == "adaptive" {
+			parseAdaptiveOptions(config)
+		}
+		return lb, nil
 	case "relay":
 		return nil, fmt.Errorf("%w: The group [%s] with relay type was removed, please using dialer-proxy instead", errType, groupName)
 	default:

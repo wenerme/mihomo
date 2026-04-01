@@ -1,9 +1,13 @@
 package inbound
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/utils"
@@ -83,9 +87,17 @@ func (m *Mieru) Listen(tunnel C.Tunnel) error {
 			if err != nil {
 				if !m.server.IsRunning() {
 					break
-				} else {
-					continue
 				}
+				// Fatal multiplexer errors (closed/EOF) never recover and would
+				// otherwise spin this loop at full speed; stop accepting instead.
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) {
+					log.Warnln("Mieru[%s] accept loop stopped: %s", m.Name(), err)
+					break
+				}
+				// Transient per-connection errors (bad client handshake, etc.):
+				// keep serving. A small backoff guards against unexpected tight loops.
+				time.Sleep(10 * time.Millisecond)
+				continue
 			}
 			go mieru.Handle(c, tunnel, req, additions...)
 		}

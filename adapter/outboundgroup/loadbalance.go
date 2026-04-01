@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter/outboundgroup/peakewma"
 	"github.com/metacubex/mihomo/common/callback"
 	"github.com/metacubex/mihomo/common/lru"
 	N "github.com/metacubex/mihomo/common/net"
@@ -39,6 +40,39 @@ var errHashKey = errors.New("unsupported hash-key")
 
 // keyFn derives the value a hashing strategy pins a request on.
 type keyFn = func(metadata *C.Metadata) string
+
+// adaptivePool is the shared Peak-EWMA metric registry for the adaptive
+// strategy. Metrics are keyed by proxy name and shared across all load-balance
+// groups, so a proxy keeps one metric everywhere it appears.
+var adaptivePool = peakewma.NewPool(peakewma.DefaultOptions())
+
+// RecordProxySuccess / RecordProxyFailure are thin shims kept for external
+// callers (e.g. other packages). The REST API uses the snapshot accessors below.
+func RecordProxySuccess(proxyName string, latency time.Duration) {
+	adaptivePool.RecordSuccess(proxyName, latency)
+}
+
+func RecordProxyFailure(proxyName string) { adaptivePool.RecordFailure(proxyName) }
+
+// AdaptiveSnapshot is a monitoring view of one proxy's adaptive metrics.
+type AdaptiveSnapshot = peakewma.Snapshot
+
+// AdaptiveOptionsView is the active adaptive option set plus the derived alpha.
+type AdaptiveOptionsView struct {
+	peakewma.Options
+	LatencyAlpha float64
+}
+
+// GetProxyAdaptiveSnapshot returns the full adaptive snapshot for a proxy.
+func GetProxyAdaptiveSnapshot(proxyName string) (AdaptiveSnapshot, bool) {
+	return adaptivePool.Snapshot(proxyName)
+}
+
+// GetAdaptiveOptions returns the active adaptive options (for debugging).
+func GetAdaptiveOptions() AdaptiveOptionsView {
+	o := adaptivePool.Options()
+	return AdaptiveOptionsView{Options: o, LatencyAlpha: o.LatencyAlpha()}
+}
 
 func getKey(metadata *C.Metadata) string {
 	if metadata == nil {
@@ -121,37 +155,60 @@ func jumpHash(key uint64, buckets int32) int32 {
 // DialContext implements C.ProxyAdapter
 func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
 	proxy := lb.Unwrap(metadata, true)
+	proxyName := proxy.Name()
+	start := time.Now()
+
+	// Track in-flight requests so the adaptive strategy can balance by load.
+	adaptivePool.AddInflight(proxyName, 1)
+
 	c, err = proxy.DialContext(ctx, metadata)
 
-	if err == nil {
-		c.AppendToChains(lb)
-	} else {
+	if err != nil {
 		lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
+		RecordProxyFailure(proxyName)
+		adaptivePool.AddInflight(proxyName, -1)
+		return
 	}
 
+	c.AppendToChains(lb)
+	// Record successful dial latency for adaptive strategy
+	RecordProxySuccess(proxyName, time.Since(start))
+
 	if N.NeedHandshake(c) {
+		handshakeStart := time.Now()
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
 			if err == nil {
 				lb.onDialSuccess()
+				// Record successful handshake latency
+				RecordProxySuccess(proxyName, time.Since(handshakeStart))
 			} else {
 				lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
+				// Record handshake failure
+				RecordProxyFailure(proxyName)
 			}
 		})
 	}
+
+	// Decrement in-flight once the connection is closed.
+	c = callback.NewCloseCallbackConn(c, func() { adaptivePool.AddInflight(proxyName, -1) })
 
 	return
 }
 
 // ListenPacketContext implements C.ProxyAdapter
 func (lb *LoadBalance) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (pc C.PacketConn, err error) {
-	defer func() {
-		if err == nil {
-			pc.AppendToChains(lb)
-		}
-	}()
-
 	proxy := lb.Unwrap(metadata, true)
-	return proxy.ListenPacketContext(ctx, metadata)
+	proxyName := proxy.Name()
+	adaptivePool.AddInflight(proxyName, 1)
+
+	pc, err = proxy.ListenPacketContext(ctx, metadata)
+	if err != nil {
+		adaptivePool.AddInflight(proxyName, -1)
+		return nil, err
+	}
+	pc.AppendToChains(lb)
+	pc = callback.NewCloseCallbackPacketConn(pc, func() { adaptivePool.AddInflight(proxyName, -1) })
+	return pc, nil
 }
 
 // SupportUDP implements C.ProxyAdapter
@@ -250,6 +307,65 @@ func strategyStickySessions(url string, keyOf keyFn) strategyFn {
 	}
 }
 
+// parseAdaptiveOptions maps load-balance group config into peakewma.Options and
+// applies it to the shared pool. This is the only place the host config couples
+// to the algorithm; everything numeric lives in the peakewma package.
+func parseAdaptiveOptions(config map[string]any) {
+	opts := peakewma.DefaultOptions()
+	if n, ok := configInt(config["sample-window"]); ok && n > 1 {
+		opts.SampleWindow = n
+	}
+	if w, ok := config["failure-weight"].(float64); ok && w >= 0 {
+		opts.FailureWeight = w
+	}
+	if w, ok := config["jitter-weight"].(float64); ok && w >= 0 {
+		opts.JitterWeight = w
+	}
+	if alpha, ok := config["alpha"].(float64); ok && alpha > 0 && alpha <= 1 {
+		opts.Alpha = alpha // explicit override of the window-derived alpha
+	}
+	adaptivePool.SetOptions(opts)
+}
+
+func configInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	}
+	return 0, false
+}
+
+// strategyAdaptive uses the shared Peak-EWMA pool with P2C selection. The host
+// layer only: filters alive proxies, maps names back to proxies, and seeds cold
+// starts from the URL-test delay. All scoring/selection lives in peakewma.Pool.
+func strategyAdaptive(url string) strategyFn {
+	return func(proxies []C.Proxy, metadata *C.Metadata, touch bool) C.Proxy {
+		var names []string
+		byName := make(map[string]C.Proxy, len(proxies))
+		for _, p := range proxies {
+			if p.AliveForTestUrl(url) {
+				names = append(names, p.Name())
+				byName[p.Name()] = p
+			}
+		}
+		if len(names) == 0 {
+			return proxies[0] // all down: fall back to first
+		}
+
+		seed := func(name string) float64 {
+			if p, ok := byName[name]; ok {
+				return float64(p.LastDelayForTestUrl(url))
+			}
+			return 0
+		}
+		return byName[adaptivePool.Pick(names, seed)]
+	}
+}
+
 // Unwrap implements C.ProxyAdapter
 func (lb *LoadBalance) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	proxies := lb.GetProxies(touch)
@@ -303,6 +419,11 @@ func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOptio
 		strategyFn = strategyRoundRobin(option.URL)
 	case "sticky-sessions":
 		strategyFn = strategyStickySessions(option.URL, withKey(getKeyWithSrcAndDst))
+	case "adaptive":
+		if loadBalanceOption.HashKey != "" {
+			return nil, fmt.Errorf("%w: adaptive does not hash", errHashKey)
+		}
+		strategyFn = strategyAdaptive(option.URL)
 	default:
 		return nil, fmt.Errorf("%w: %s", errStrategy, loadBalanceOption.Strategy)
 	}
