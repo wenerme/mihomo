@@ -27,11 +27,18 @@ test/config/cache*
 .vscode/
 .fleet/
 
+# Agent docs
+.agents/
+.claude/
+
 # Local dev files
 *.log
 *.local.md
 *.local.just
+*_local_test.go
 local/
 local.mk
 /mihomo
 /mihomo-*
+justfile
+wiki/
