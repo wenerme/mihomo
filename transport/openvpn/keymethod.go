@@ -95,6 +95,14 @@ func ParseServerKeyMethod2Record(packet []byte) (*KeyMethod2Record, error) {
 	return record, err
 }
 
+func ParseServerKeyMethod2RecordWithRemainder(packet []byte) (*KeyMethod2Record, []byte, error) {
+	record, consumed, err := ParseServerKeyMethod2RecordConsumed(packet)
+	if err != nil {
+		return nil, nil, err
+	}
+	return record, cloneBytes(packet[consumed:]), nil
+}
+
 // ParseServerKeyMethod2RecordConsumed parses a server key-method-2 record and
 // reports how many bytes were consumed so following TLS control data
 // (PUSH_REPLY / AUTH_FAILED) can be preserved.
@@ -209,7 +217,7 @@ func looksLikeFollowingTLSControl(b []byte) bool {
 }
 
 func DeriveClientKeyMaterial(sources KeySource2, clientSession, serverSession SessionID, cipherKeyLen int) (*KeyMaterial, error) {
-	if cipherKeyLen != 16 && cipherKeyLen != 24 && cipherKeyLen != 32 {
+	if cipherKeyLen != 0 && cipherKeyLen != 16 && cipherKeyLen != 24 && cipherKeyLen != 32 {
 		return nil, fmt.Errorf("unsupported data cipher key length %d", cipherKeyLen)
 	}
 	var master [48]byte
@@ -263,7 +271,18 @@ func InstallScriptOptionsString(proto, cipher, auth string, compLZO string) stri
 		mtu = "1544"
 		comp = "comp-lzo,"
 	}
+	if cipher == CipherNone && auth == AuthNone {
+		// OpenVPN omits the cipher field entirely in the null-cipher OCC string.
+		return fmt.Sprintf("V4,dev-type tun,link-mtu 1505,tun-mtu 1500,proto %s,%sauth [null-digest],keysize 0,key-method 2,tls-client", protoName, comp)
+	}
 	return fmt.Sprintf("V4,dev-type tun,link-mtu %s,tun-mtu 1500,proto %s,%scipher %s,auth %s,keysize %s,key-method 2,tls-client", mtu, protoName, comp, cipher, auth, keysize)
+}
+
+func optionCipherName(cipher string) string {
+	if cipher == CipherNone {
+		return "none"
+	}
+	return cipher
 }
 
 func InstallScriptPeerInfo(cipher string, dataCiphers []string, compLZO string, peerInfo map[string]string) string {
@@ -277,11 +296,11 @@ func InstallScriptPeerInfo(cipher string, dataCiphers []string, compLZO string, 
 	}
 	// Build the IV_CIPHERS string. If a data-ciphers list is configured,
 	// send all entries colon-separated. Otherwise, send just the single cipher.
-	ivCiphers := cipher
+	ivCiphers := optionCipherName(cipher)
 	if len(dataCiphers) > 0 {
 		normalized := make([]string, len(dataCiphers))
 		for i, c := range dataCiphers {
-			normalized[i] = normalizeCipher(c)
+			normalized[i] = optionCipherName(normalizeCipher(c))
 		}
 		ivCiphers = strings.Join(normalized, ":")
 	}

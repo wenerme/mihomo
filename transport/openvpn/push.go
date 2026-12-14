@@ -21,6 +21,9 @@ type PushReply struct {
 	Redirect  bool
 	BlockIPv6 bool
 
+	Ping        time.Duration
+	PingRestart time.Duration
+
 	// DataCiphers is the list of data channel ciphers pushed by the server
 	// via the "data-ciphers" option (OpenVPN 2.5+).
 	DataCiphers []string
@@ -126,6 +129,19 @@ func parsePushReplyInner(message string) (*PushReply, error) {
 					return nil, fmt.Errorf("parse pushed peer-id %q: %w", fields[1], err)
 				}
 				reply.PeerID = uint32(id)
+			}
+		case "ping", "ping-restart":
+			if len(fields) != 2 {
+				return nil, fmt.Errorf("invalid pushed %s", fields[0])
+			}
+			seconds, err := strconv.ParseUint(fields[1], 10, 32)
+			if err != nil {
+				return nil, fmt.Errorf("parse pushed %s %q: %w", fields[0], fields[1], err)
+			}
+			if fields[0] == "ping" {
+				reply.Ping = time.Duration(seconds) * time.Second
+			} else {
+				reply.PingRestart = time.Duration(seconds) * time.Second
 			}
 		case "redirect-gateway":
 			reply.Redirect = true

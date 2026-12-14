@@ -42,6 +42,7 @@ func IsPingPacket(packet []byte) bool {
 }
 
 type DataChannel struct {
+	plain    bool
 	sendAEAD cipher.AEAD
 	recvAEAD cipher.AEAD
 
@@ -84,6 +85,17 @@ type DataChannel struct {
 func NewDataChannel(keys *KeyMaterial, cipherName, authName string, peerID uint32, keyID uint8) (*DataChannel, error) {
 	if keys == nil {
 		return nil, errors.New("nil openvpn key material")
+	}
+	if cipherName == CipherNone {
+		if authName != AuthNone {
+			return nil, fmt.Errorf("openvpn cipher none requires auth none, got %q", authName)
+		}
+		return &DataChannel{
+			plain:  true,
+			keyID:  keyID & KeyIDMask,
+			peerID: peerID,
+			header: dataHeader(peerID, keyID),
+		}, nil
 	}
 	if isDataChannelAEAD(cipherName) {
 		send, err := newDataChannelAEAD(cipherName, keys.SendCipherKey)
@@ -203,6 +215,12 @@ func (d *DataChannel) Encrypt(packet []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if d.plain {
+		out := make([]byte, 0, len(d.header)+4+len(packet))
+		out = append(out, d.header...)
+		out = binary.BigEndian.AppendUint32(out, packetID)
+		return append(out, packet...), nil
+	}
 	var encrypted []byte
 	if d.sendAEAD != nil {
 		encrypted, err = d.encryptAEAD(packet, packetID)
@@ -264,6 +282,15 @@ func (d *DataChannel) Decrypt(packet []byte) ([]byte, error) {
 	headerSize, err := dataPacketHeaderSize(packet)
 	if err != nil {
 		return nil, err
+	}
+	if d.plain {
+		if len(packet) <= headerSize+4 {
+			return nil, errors.New("openvpn plain data packet too short")
+		}
+		if err := d.acceptPacketID(binary.BigEndian.Uint32(packet[headerSize:])); err != nil {
+			return nil, err
+		}
+		return cloneBytes(packet[headerSize+4:]), nil
 	}
 	if d.recvAEAD != nil {
 		return d.decryptAEAD(packet, headerSize)

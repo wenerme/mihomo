@@ -24,6 +24,8 @@ const (
 	CipherAES192CBC        = "AES-192-CBC"
 	CipherAES256CBC        = "AES-256-CBC"
 	CipherChaCha20Poly1305 = "CHACHA20-POLY1305"
+	CipherNone             = "NONE"
+	AuthNone               = "NONE"
 	AuthMD5                = "MD5"
 	AuthSHA1               = "SHA1"
 	AuthSHA256             = "SHA256"
@@ -90,6 +92,8 @@ func (c ClientConfig) DataCipherKeyLength() int {
 // CipherKeyLength returns the key size for a given cipher name.
 func CipherKeyLength(cipher string) int {
 	switch cipher {
+	case CipherNone:
+		return 0
 	case CipherAES256GCM, CipherAES256CBC, CipherChaCha20Poly1305:
 		return 32
 	case CipherAES192GCM, CipherAES192CBC:
@@ -164,7 +168,7 @@ func (c ClientConfig) NegotiateCipher(pushedCiphers []string, pushedCipher strin
 	return c.Cipher, nil
 }
 
-// isSupportedCipher returns true if the cipher name is recognized.
+// Only encrypted ciphers may be selected from an unsolicited server push.
 func isSupportedCipher(cipher string) bool {
 	switch cipher {
 	case CipherAES128GCM, CipherAES192GCM, CipherAES256GCM,
@@ -279,11 +283,14 @@ func (c *ClientConfig) ValidateInstallScriptSubset() error {
 	if c.Proto != ProtoUDP && c.Proto != ProtoTCP {
 		return fmt.Errorf("unsupported openvpn proto %q: only udp and tcp are supported", c.Proto)
 	}
-	if c.Cipher != CipherAES128GCM && c.Cipher != CipherAES192GCM && c.Cipher != CipherAES256GCM && c.Cipher != CipherAES128CBC && c.Cipher != CipherAES192CBC && c.Cipher != CipherAES256CBC && c.Cipher != CipherChaCha20Poly1305 {
-		return fmt.Errorf("unsupported openvpn cipher %q: only %s, %s, %s, %s, %s, %s and %s are supported", c.Cipher, CipherAES128GCM, CipherAES192GCM, CipherAES256GCM, CipherAES128CBC, CipherAES192CBC, CipherAES256CBC, CipherChaCha20Poly1305)
+	if (c.Cipher == CipherNone) != (c.Auth == AuthNone) {
+		return errors.New("openvpn cipher none and auth none must be configured together")
 	}
-	if c.Auth != AuthMD5 && c.Auth != AuthSHA1 && c.Auth != AuthSHA256 && c.Auth != AuthSHA384 && c.Auth != AuthSHA512 {
-		return fmt.Errorf("unsupported openvpn auth %q: only %s, %s, %s, %s and %s are supported", c.Auth, AuthMD5, AuthSHA1, AuthSHA256, AuthSHA384, AuthSHA512)
+	if c.Cipher != CipherNone && !isSupportedCipher(c.Cipher) {
+		return fmt.Errorf("unsupported openvpn cipher %q", c.Cipher)
+	}
+	if c.Auth != AuthNone && c.Auth != AuthMD5 && c.Auth != AuthSHA1 && c.Auth != AuthSHA256 && c.Auth != AuthSHA384 && c.Auth != AuthSHA512 {
+		return fmt.Errorf("unsupported openvpn auth %q", c.Auth)
 	}
 	if c.KeyDirection != "1" && c.KeyDirection != "0" && c.KeyDirection != "" {
 		return fmt.Errorf("unsupported openvpn key-direction %q: only '1' and '0' are supported", c.KeyDirection)

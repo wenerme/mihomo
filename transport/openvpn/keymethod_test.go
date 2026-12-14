@@ -91,6 +91,20 @@ func TestInstallScriptOptionsCBCSHA1(t *testing.T) {
 	}
 }
 
+func TestInstallScriptOptionsNoneMatchesOpenVPNOCC(t *testing.T) {
+	options := InstallScriptOptionsString(ProtoUDP, CipherNone, AuthNone, "")
+	want := "V4,dev-type tun,link-mtu 1505,tun-mtu 1500,proto UDPv4,auth [null-digest],keysize 0,key-method 2,tls-client"
+	if options != want {
+		t.Fatalf("unexpected options:\n got: %s\nwant: %s", options, want)
+	}
+	for _, list := range [][]string{nil, {"none"}} {
+		info := InstallScriptPeerInfo(CipherNone, list, "", nil)
+		if !bytes.Contains([]byte(info), []byte("IV_CIPHERS=none\n")) {
+			t.Fatalf("unexpected peer info: %q", info)
+		}
+	}
+}
+
 func TestInstallScriptPeerInfo(t *testing.T) {
 	// Without user-defined peer-info the output is unchanged (backward compatible).
 	base := InstallScriptPeerInfo(CipherAES128GCM, nil, "", nil)
@@ -142,6 +156,11 @@ func TestParseServerKeyMethod2Record(t *testing.T) {
 	}
 	if record.Sources.Server.Random1[0] != 1 || record.Sources.Server.Random2[0] != 2 {
 		t.Fatalf("unexpected server randoms")
+	}
+	tail := []byte("PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0,peer-id 2\x00")
+	_, remainder, err := ParseServerKeyMethod2RecordWithRemainder(append(packet, tail...))
+	if err != nil || !bytes.Equal(remainder, tail) {
+		t.Fatalf("trailing control message = %q, err = %v", remainder, err)
 	}
 }
 

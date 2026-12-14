@@ -1643,6 +1643,12 @@ func mergePushReply(prev, next *PushReply) *PushReply {
 	if next.PeerID == PeerIDUnset {
 		next.PeerID = prev.PeerID
 	}
+	if next.Ping == 0 {
+		next.Ping = prev.Ping
+	}
+	if next.PingRestart == 0 {
+		next.PingRestart = prev.PingRestart
+	}
 	if next.Cipher == "" {
 		next.Cipher = prev.Cipher
 	}

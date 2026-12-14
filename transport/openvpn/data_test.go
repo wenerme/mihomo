@@ -7,7 +7,59 @@ import (
 	"encoding/binary"
 	"errors"
 	"testing"
+	"time"
 )
+
+func TestDataChannelNoneRequiresExplicitOptIn(t *testing.T) {
+	cfg := yamlStyleConfig()
+	cfg.TLSCrypt = nil
+	cfg.Cipher = "none"
+	if err := cfg.Prepare(); err == nil {
+		t.Fatal("cipher none without auth none accepted")
+	}
+	cfg.Auth = "none"
+	if err := cfg.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DataCipherKeyLength() != 0 {
+		t.Fatal("expected null cipher to use a zero-length key")
+	}
+	encrypted := yamlStyleConfig()
+	if _, err := encrypted.NegotiateCipher(nil, "none"); err == nil {
+		t.Fatal("unsolicited server downgrade accepted")
+	}
+	if _, err := NewDataChannel(&KeyMaterial{}, CipherNone, encrypted.Auth, 7, 0); err == nil {
+		t.Fatal("plain data channel accepted with configured HMAC")
+	}
+}
+
+func TestDataChannelNoneRoundTrip(t *testing.T) {
+	for _, peerID := range []uint32{PeerIDUnset, 7} {
+		d, err := NewDataChannel(&KeyMaterial{}, CipherNone, AuthNone, peerID, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		packet, err := d.Encrypt(openVPNPingPacket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		header := dataHeader(peerID, 3)
+		want := binary.BigEndian.AppendUint32(header, 1)
+		if d.keyID != 3 || !bytes.Equal(packet, append(want, openVPNPingPacket...)) {
+			t.Fatalf("unexpected plain frame for peer %d: %x", peerID, packet)
+		}
+		if _, err := d.Decrypt(packet[:len(header)+3]); err == nil {
+			t.Fatal("truncated packet ID accepted")
+		}
+		plain, err := d.Decrypt(packet)
+		if err != nil || !IsPingPacket(plain) {
+			t.Fatalf("plain ping = %x, err = %v", plain, err)
+		}
+		if _, err := d.Decrypt(packet); err == nil {
+			t.Fatal("duplicate packet accepted")
+		}
+	}
+}
 
 func TestDataChannelAESGCMV2RoundTrip(t *testing.T) {
 	clientKeys := &KeyMaterial{
@@ -114,7 +166,7 @@ func TestDataChannelAcceptsOutOfOrderPacketsWithinReplayWindow(t *testing.T) {
 }
 
 func TestParsePushReply(t *testing.T) {
-	reply, err := ParsePushReply("PUSH_REPLY,redirect-gateway def1,dhcp-option DNS 8.8.8.8,ifconfig 10.8.0.2 255.255.255.0,peer-id 3,block-ipv6\x00")
+	reply, err := ParsePushReply("PUSH_REPLY,redirect-gateway def1,dhcp-option DNS 8.8.8.8,ifconfig 10.8.0.2 255.255.255.0,peer-id 3,ping 3,ping-restart 18,block-ipv6\x00")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,6 +178,16 @@ func TestParsePushReply(t *testing.T) {
 	}
 	if len(reply.DNS) != 1 || reply.DNS[0].String() != "8.8.8.8" {
 		t.Fatalf("unexpected DNS: %#v", reply.DNS)
+	}
+	if reply.Ping != 3*time.Second || reply.PingRestart != 18*time.Second {
+		t.Fatalf("unexpected ping timers: %#v", reply)
+	}
+}
+
+func TestPushReplyPreservesKeepaliveAcrossSegments(t *testing.T) {
+	reply, _, ok := takePushReply([]byte("PUSH_REPLY,ping 3,ping-restart 18,push-continuation 2\x00PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0,push-continuation 1\x00"))
+	if !ok || reply == nil || reply.Ping != 3*time.Second || reply.PingRestart != 18*time.Second {
+		t.Fatalf("keepalive lost across PUSH_REPLY segments: %#v", reply)
 	}
 }
 

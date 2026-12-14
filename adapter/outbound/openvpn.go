@@ -357,7 +357,7 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.R
 			IPv6: openVPNPrefixesHas6(push.Prefixes),
 		})
 	}
-	o.startPacketLoops()
+	o.startPacketLoops(push)
 	return o.tunDevice, o.resolver, nil
 }
 
@@ -389,7 +389,15 @@ func (o *OpenVPN) openPacketIO(ctx context.Context) (ovpn.PacketIO, error) {
 	}
 }
 
-func (o *OpenVPN) startPacketLoops() {
+func (o *OpenVPN) startPacketLoops(push *ovpn.PushReply) {
+	// Pushed keepalives apply to this connection, not subsequent reconnects.
+	pingInterval, pingRestart := o.config.PingInterval, o.config.PingRestart
+	if push.Ping > 0 {
+		pingInterval = push.Ping
+	}
+	if push.PingRestart > 0 {
+		pingRestart = push.PingRestart
+	}
 	runCtx, runCancel := context.WithCancel(o.runCtx)
 	client := o.client
 	tunDevice := o.tunDevice
@@ -451,15 +459,15 @@ func (o *OpenVPN) startPacketLoops() {
 		}
 	}()
 
-	if o.config.PingInterval > 0 {
+	if pingInterval > 0 {
 		go func() {
 			defer stop()
-			ticker := time.NewTicker(o.config.PingInterval)
+			ticker := time.NewTicker(pingInterval)
 			defer ticker.Stop()
 			for runCtx.Err() == nil {
 				select {
 				case <-ticker.C:
-					if sinceSend := client.SinceSend(); sinceSend >= o.config.PingInterval {
+					if sinceSend := client.SinceSend(); sinceSend >= pingInterval {
 						if err := client.WritePing(runCtx); err != nil {
 							if !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) {
 								log.Warnln("[OpenVPN](%s) error writing ping packet: %v", o.name, err)
@@ -475,15 +483,15 @@ func (o *OpenVPN) startPacketLoops() {
 		}()
 	}
 
-	if o.config.PingRestart > 0 {
+	if pingRestart > 0 {
 		go func() {
 			defer stop()
-			ticker := time.NewTicker(o.config.PingRestart)
+			ticker := time.NewTicker(pingRestart)
 			defer ticker.Stop()
 			for runCtx.Err() == nil {
 				select {
 				case <-ticker.C:
-					if sinceReceive := client.SinceReceive(); sinceReceive >= o.config.PingRestart {
+					if sinceReceive := client.SinceReceive(); sinceReceive >= pingRestart {
 						log.Warnln(
 							"[OpenVPN](%s) ping-restart timeout: no packet received for %s",
 							o.name,
