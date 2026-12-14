@@ -1,0 +1,98 @@
+name: Publish GHCR image
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ghcr-${{ github.ref }}
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
+
+jobs:
+  image:
+    if: github.repository == 'wenerme/mihomo' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: '0'
+      IMAGE: ghcr.io/wenerme/mihomo
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+
+      - name: Test
+        env:
+          SKIP_CONCURRENT_TEST: '1'
+          SKIP_INTEROP_TEST: '1'
+        run: go test -mod=readonly -tags with_gvisor ./...
+
+      - name: Prepare Docker build context
+        id: prepare
+        shell: bash
+        run: |
+          context="$RUNNER_TEMP/mihomo-image"
+          mkdir -p "$context/bin" "$context/geodata"
+          cp docker/ghcr.Dockerfile "$context/Dockerfile"
+
+          version="develop-${GITHUB_SHA:0:12}"
+          build_time=$(git show -s --format=%cI HEAD)
+          module=github.com/metacubex/mihomo/constant
+          for arch in amd64 arm64; do
+            GOOS=linux GOARCH="$arch" GOAMD64=v1 go build -mod=readonly -tags with_gvisor -trimpath \
+              -ldflags "-s -w -buildid= -X $module.Version=$version -X $module.BuildTime=$build_time" \
+              -o "$context/bin/mihomo-$arch" .
+          done
+
+      - name: Download and verify Geo data
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/mihomo-image/geodata"
+          fetch=(curl -fsSL --proto '=https' --retry 4 --retry-all-errors --connect-timeout 15 --max-time 180)
+          release=$("${fetch[@]}" https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/tags/latest)
+          for file in geoip.metadb geosite.dat geoip.dat; do
+            digest=$(jq -er --arg name "$file" '.assets[] | select(.name == $name) | .digest' <<< "$release")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            "${fetch[@]}" -o "$file" "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/$file"
+            printf '%s  %s\n' "${digest#sha256:}" "$file" | shasum -a 256 -c -
+          done
+
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish commit image
+        id: publish
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ runner.temp }}/mihomo-image
+          file: ${{ runner.temp }}/mihomo-image/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Update develop only for the current branch tip
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          printf 'Image: `%s@%s`\n' "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/develop" --jq '.object.sha')
+          if [[ "$tip" == "$GITHUB_SHA" ]]; then
+            docker buildx imagetools create --tag "$IMAGE:develop" "$IMAGE@$DIGEST"
+          fi
